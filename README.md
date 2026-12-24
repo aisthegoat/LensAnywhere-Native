@@ -25,7 +25,7 @@ It lets you capture any region of your Windows screen with a customizable global
 
 ### Key Improvements in This Fork
 
-- **Direct HTTPS Upload to Google Lens**: Replaces the broken `trycloudflare.com` + `uploadbyurl` workaround with direct WinHTTP `multipart/form-data` upload to `lens.google.com/v3/upload`. No `cloudflared.exe`, no local HTTP server, and zero tunnel expiration issues.
+- **Same-Session Browser Upload to Google Lens**: Replaces the broken `trycloudflare.com` + `uploadbyurl` workaround with a one-shot ephemeral `127.0.0.1` auto-submitting form to `lens.google.com/v3/upload`. The `POST` runs directly inside your default browser (preserving Google session cookies), with no `cloudflared.exe`, no permanent server, and zero temp files.
 - **Fixed Persistent Configuration (`%APPDATA%\LensAnywhere\settings.json`)**: Fixes the bug where settings and `onboarding_completed` were written inside PyInstaller's temporary `_MEI*` folder and lost on every launch.
 - **Native C++20 Win32 + GDI+ Rewrite (`native/`)**: Removes the Python/PySide6 runtime, PyInstaller bootloader, and embedded tunnel binary:
   - **Tiny Executable & Zero External Dependencies**: Single standalone executable with no runtime extraction.
@@ -45,7 +45,7 @@ It lets you capture any region of your Windows screen with a customizable global
 ## Features
 
 - **Instant Region Cropping**: Per-monitor DPI-aware translucent overlay (`Shift+Alt+S` by default, customizable in Settings).
-- **Direct Google Lens Search**: Uploads captured PNG bytes directly from RAM to Google Lens over HTTPS and opens the results in your default browser.
+- **Direct Google Lens Search**: Keeps captured PNG bytes strictly in RAM and hands them off to your default browser via a one-shot local auto-submitting form to Google Lens.
 - **Clipboard & Auto-Save**: Optional automatic copy to clipboard (`CF_DIB`) and saving PNG captures to a chosen folder.
 - **Background System Tray**: Minimal footprint with dark-themed Settings and Welcome windows built with native Win32/GDI+.
 
@@ -79,7 +79,7 @@ Settings are stored persistently per user at:
 
 ## Privacy & Legal Disclaimer
 
-- **Data Handling**: LensAnywhere does not upload or persist screenshots on third-party image hosts; captures stay in memory and are sent directly over HTTPS to Google Lens.
+- **Data Handling**: LensAnywhere does not upload or persist screenshots on third-party image hosts or temp files; captures stay in memory and are handed off directly to your default browser for submission to Google Lens.
 - **Non-Affiliation**: Independent open-source utility, not affiliated with or endorsed by Google LLC. *Google Lens* is a trademark of Google LLC.
 
 ---

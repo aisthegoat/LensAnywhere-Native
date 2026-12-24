@@ -24,7 +24,7 @@ $args = @(
 ) + $sources + @(
     $resObj,
     "-o", $outExe,
-    "-lgdiplus", "-lwinhttp", "-ldwmapi",
+    "-lgdiplus", "-lws2_32", "-lwinhttp", "-ldwmapi",
     "-lole32", "-lshell32", "-lcomctl32", "-luxtheme", "-lshlwapi", "-luuid"
 )
 

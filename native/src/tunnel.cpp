@@ -1,11 +1,13 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <shellapi.h>
-#include <winhttp.h>
 
 #include "tunnel.hpp"
 #include "settings.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <random>
@@ -16,265 +18,298 @@
 namespace {
 
 constexpr size_t kMaxUploadBytes = 50u * 1024u * 1024u;
-constexpr size_t kMaxResponseBytes = 256u * 1024u;
-constexpr DWORD kWriteChunkSize = 65536u;
+constexpr int kSendChunkSize = 65536;
+constexpr int kMaxRequestBytes = 8192;
 
-struct WinHttpHandle {
-    HINTERNET h = nullptr;
-    WinHttpHandle() = default;
-    explicit WinHttpHandle(HINTERNET handle) : h(handle) {}
-    ~WinHttpHandle() {
-        if (h) WinHttpCloseHandle(h);
-    }
-    WinHttpHandle(const WinHttpHandle&) = delete;
-    WinHttpHandle& operator=(const WinHttpHandle&) = delete;
-    explicit operator bool() const { return h != nullptr; }
-    HINTERNET get() const { return h; }
-};
+std::atomic<bool> g_wsa_ready{false};
 
-std::string GenerateBoundary() {
+std::string GenerateTokenHex32() {
     std::random_device rd;
     uint64_t r1 = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
     uint64_t r2 = static_cast<uint64_t>(GetTickCount64()) ^ (static_cast<uint64_t>(rd()) << 16);
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "----LensAnywhereBoundary%016llx%016llx",
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%016llx%016llx",
                   static_cast<unsigned long long>(r1),
                   static_cast<unsigned long long>(r2));
     return std::string(buf);
 }
 
-bool WriteAllChunks(HINTERNET hReq, const void* data, size_t len) {
-    const uint8_t* ptr = static_cast<const uint8_t*>(data);
+std::string Base64Encode(const std::vector<uint8_t>& data) {
+    static constexpr char kAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((data.size() + 2) / 3) * 4);
+
+    size_t i = 0;
+    while (i + 2 < data.size()) {
+        uint32_t n = (static_cast<uint32_t>(data[i]) << 16) |
+                     (static_cast<uint32_t>(data[i + 1]) << 8) |
+                     static_cast<uint32_t>(data[i + 2]);
+        out.push_back(kAlphabet[(n >> 18) & 0x3Fu]);
+        out.push_back(kAlphabet[(n >> 12) & 0x3Fu]);
+        out.push_back(kAlphabet[(n >> 6) & 0x3Fu]);
+        out.push_back(kAlphabet[n & 0x3Fu]);
+        i += 3;
+    }
+
+    if (i < data.size()) {
+        uint32_t n = static_cast<uint32_t>(data[i]) << 16;
+        if (i + 1 < data.size()) {
+            n |= static_cast<uint32_t>(data[i + 1]) << 8;
+        }
+        out.push_back(kAlphabet[(n >> 18) & 0x3Fu]);
+        out.push_back(kAlphabet[(n >> 12) & 0x3Fu]);
+        if (i + 1 < data.size()) {
+            out.push_back(kAlphabet[(n >> 6) & 0x3Fu]);
+        } else {
+            out.push_back('=');
+        }
+        out.push_back('=');
+    }
+
+    return out;
+}
+
+bool SendAll(SOCKET s, const char* data, size_t len) {
     size_t offset = 0;
     while (offset < len) {
-        DWORD to_write = static_cast<DWORD>(std::min<size_t>(kWriteChunkSize, len - offset));
-        DWORD written = 0;
-        if (!WinHttpWriteData(hReq, ptr + offset, to_write, &written) || written != to_write) {
-            return false;
-        }
-        offset += written;
+        int chunk = static_cast<int>(std::min<size_t>(static_cast<size_t>(kSendChunkSize), len - offset));
+        int sent = send(s, data + offset, chunk, 0);
+        if (sent <= 0) return false;
+        offset += static_cast<size_t>(sent);
     }
     return true;
 }
 
-bool QueryLocationHeader(HINTERNET hReq, std::wstring& out_location) {
-    DWORD size = 0;
-    WinHttpQueryHeaders(
-        hReq,
-        WINHTTP_QUERY_LOCATION,
-        WINHTTP_HEADER_NAME_BY_INDEX,
-        WINHTTP_NO_OUTPUT_BUFFER,
-        &size,
-        WINHTTP_NO_HEADER_INDEX
-    );
-    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || size == 0) {
-        return false;
-    }
-
-    std::wstring buf(size / sizeof(wchar_t) + 1, L'\0');
-    DWORD buf_bytes = static_cast<DWORD>(buf.size() * sizeof(wchar_t));
-    if (!WinHttpQueryHeaders(
-            hReq,
-            WINHTTP_QUERY_LOCATION,
-            WINHTTP_HEADER_NAME_BY_INDEX,
-            buf.data(),
-            &buf_bytes,
-            WINHTTP_NO_HEADER_INDEX)) {
-        return false;
-    }
-
-    buf.resize(buf_bytes / sizeof(wchar_t));
-    while (!buf.empty() && buf.back() == L'\0') {
-        buf.pop_back();
-    }
-    if (buf.empty()) return false;
-
-    if (buf.front() == L'/') {
-        out_location = L"https://lens.google.com" + buf;
-    } else {
-        out_location = std::move(buf);
-    }
-    return out_location.rfind(L"https://", 0) == 0;
+std::string ParseRequestPath(const std::string& req) {
+    size_t sp1 = req.find(' ');
+    if (sp1 == std::string::npos) return {};
+    size_t sp2 = req.find(' ', sp1 + 1);
+    if (sp2 == std::string::npos || sp2 <= sp1 + 1) return {};
+    return req.substr(sp1 + 1, sp2 - sp1 - 1);
 }
 
-void ReplaceAll(std::string& s, const std::string& from, const std::string& to) {
-    if (from.empty()) return;
-    size_t pos = 0;
-    while ((pos = s.find(from, pos)) != std::string::npos) {
-        s.replace(pos, from.size(), to);
-        pos += to.size();
+void DrainAndClose(SOCKET client) {
+    shutdown(client, SD_SEND);
+    DWORD drain_timeout = 200;
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&drain_timeout), sizeof(drain_timeout));
+    char buf[512];
+    auto start = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(200)) {
+        int r = recv(client, buf, sizeof(buf), 0);
+        if (r <= 0) break;
     }
-}
-
-bool ExtractSearchUrlFromBody(HINTERNET hReq, std::wstring& out_url) {
-    std::string body;
-    body.reserve(16384);
-    DWORD avail = 0;
-    while (body.size() < kMaxResponseBytes && WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
-        size_t remaining = kMaxResponseBytes - body.size();
-        size_t to_read = std::min<size_t>(avail, remaining);
-        size_t cur = body.size();
-        body.resize(cur + to_read);
-        DWORD got = 0;
-        if (!WinHttpReadData(hReq, body.data() + cur, static_cast<DWORD>(to_read), &got) || got == 0) {
-            body.resize(cur);
-            break;
-        }
-        body.resize(cur + got);
-    }
-
-    const std::string needle = "https://www.google.com/search?";
-    size_t start = body.find(needle);
-    if (start == std::string::npos) return false;
-
-    size_t end = start;
-    while (end < body.size()) {
-        unsigned char c = static_cast<unsigned char>(body[end]);
-        if (c == '"' || c == '\'' || c == '<' || c == '>' ||
-            c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-            break;
-        }
-        ++end;
-    }
-
-    std::string url = body.substr(start, end - start);
-    ReplaceAll(url, "&amp;", "&");
-    out_url = Utf8ToWide(url);
-    return out_url.rfind(L"https://", 0) == 0;
+    closesocket(client);
 }
 
 }  // namespace
 
 namespace Tunnel {
 
-void StartBackend() {}
+void StartBackend() {
+    if (g_wsa_ready.load()) return;
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) {
+        g_wsa_ready.store(true);
+    }
+}
 
-void ShutdownBackend() {}
+void ShutdownBackend() {
+    if (g_wsa_ready.exchange(false)) {
+        WSACleanup();
+    }
+}
 
 bool IsServerReady() {
     return true;
 }
 
-bool UploadImageToGoogleLens(const std::vector<uint8_t>& png_bytes, std::wstring& out_result_url) {
-    out_result_url.clear();
-    if (png_bytes.empty() || png_bytes.size() > kMaxUploadBytes) {
-        return false;
-    }
+std::string BuildUploadHtmlPage(const std::vector<uint8_t>& png_bytes) {
+    std::string b64 = Base64Encode(png_bytes);
 
-    std::string boundary = GenerateBoundary();
-    std::string header_part =
-        "--" + boundary + "\r\n"
-        "Content-Disposition: form-data; name=\"encoded_image\"; filename=\"image.png\"\r\n"
-        "Content-Type: image/png\r\n\r\n";
-    std::string footer_part = "\r\n--" + boundary + "--\r\n";
-    size_t total_len = header_part.size() + png_bytes.size() + footer_part.size();
-    if (total_len > 0xFFFFFFFFu) {
-        return false;
-    }
-
-    int vpw = GetSystemMetrics(SM_CXSCREEN);
-    int vph = GetSystemMetrics(SM_CYSCREEN);
-    if (vpw <= 0) vpw = 1920;
-    if (vph <= 0) vph = 1080;
-
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()
-    ).count();
-
-    wchar_t path[160];
-    std::swprintf(path, 160, L"/v3/upload?re=df&stcs=%lld&vpw=%d&vph=%d&ep=subb",
-                  static_cast<long long>(ms), vpw, vph);
-
-    WinHttpHandle hSession(WinHttpOpen(
-        L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_NO_PROXY_NAME,
-        WINHTTP_NO_PROXY_BYPASS,
-        0
-    ));
-    if (!hSession) return false;
-
-    WinHttpSetTimeouts(hSession.get(), 10000, 10000, 15000, 20000);
-
-    WinHttpHandle hConn(WinHttpConnect(hSession.get(), L"lens.google.com", INTERNET_DEFAULT_HTTPS_PORT, 0));
-    if (!hConn) return false;
-
-    const wchar_t* accept_types[] = {
-        L"text/html",
-        L"application/xhtml+xml",
-        L"application/xml;q=0.9",
-        L"*/*;q=0.8",
-        nullptr
-    };
-
-    WinHttpHandle hReq(WinHttpOpenRequest(
-        hConn.get(),
-        L"POST",
-        path,
-        nullptr,
-        L"https://lens.google.com/",
-        accept_types,
-        WINHTTP_FLAG_SECURE
-    ));
-    if (!hReq) return false;
-
-    DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    WinHttpSetOption(hReq.get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
-
-    std::wstring req_headers =
-        L"Content-Type: multipart/form-data; boundary=" + Utf8ToWide(boundary) + L"\r\n"
-        L"Origin: https://lens.google.com\r\n";
-
-    BOOL sent = WinHttpSendRequest(
-        hReq.get(),
-        req_headers.c_str(),
-        static_cast<DWORD>(req_headers.size()),
-        WINHTTP_NO_REQUEST_DATA,
-        0,
-        static_cast<DWORD>(total_len),
-        0
-    );
-    if (!sent) return false;
-
-    if (!WriteAllChunks(hReq.get(), header_part.data(), header_part.size()) ||
-        !WriteAllChunks(hReq.get(), png_bytes.data(), png_bytes.size()) ||
-        !WriteAllChunks(hReq.get(), footer_part.data(), footer_part.size())) {
-        return false;
-    }
-
-    if (!WinHttpReceiveResponse(hReq.get(), nullptr)) {
-        return false;
-    }
-
-    DWORD status_code = 0;
-    DWORD status_size = sizeof(status_code);
-    if (!WinHttpQueryHeaders(
-            hReq.get(),
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX,
-            &status_code,
-            &status_size,
-            WINHTTP_NO_HEADER_INDEX)) {
-        return false;
-    }
-
-    if (status_code >= 300 && status_code < 400) {
-        return QueryLocationHeader(hReq.get(), out_result_url);
-    }
-    if (status_code == 200) {
-        return ExtractSearchUrlFromBody(hReq.get(), out_result_url);
-    }
-    return false;
+    std::string html;
+    html.reserve(b64.size() + 1400);
+    html +=
+        "<!doctype html>\n"
+        "<html lang=\"en\">\n"
+        "<head>\n"
+        "<meta charset=\"utf-8\">\n"
+        "<meta name=\"referrer\" content=\"no-referrer\">\n"
+        "<title>Opening Google Lens...</title>\n"
+        "<style>"
+        "body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;"
+        "background:#121214;color:#e4e4e7;font-family:'Segoe UI',sans-serif;}"
+        ".box{text-align:center;padding:24px;}"
+        "button{margin-top:12px;padding:10px 18px;border:0;border-radius:8px;background:#2563eb;"
+        "color:#fff;font-size:14px;font-weight:600;cursor:pointer;}"
+        "button:hover{background:#1d4ed8;}"
+        "</style>\n"
+        "</head>\n"
+        "<body>\n"
+        "<div class=\"box\">\n"
+        "<div>Opening Google Lens...</div>\n"
+        "<form id=\"f\" method=\"POST\" enctype=\"multipart/form-data\">\n"
+        "  <input id=\"inp\" type=\"file\" name=\"encoded_image\" hidden>\n"
+        "  <button type=\"submit\">Continue to Google Lens</button>\n"
+        "</form>\n"
+        "</div>\n"
+        "<script>\n"
+        "(function(){\n"
+        "  var b64=\"";
+    html += b64;
+    html +=
+        "\";\n"
+        "  var bin=atob(b64);\n"
+        "  var u8=new Uint8Array(bin.length);\n"
+        "  for(var i=0;i<bin.length;i++){u8[i]=bin.charCodeAt(i);}\n"
+        "  var file=new File([u8],\"image.png\",{type:\"image/png\"});\n"
+        "  var dt=new DataTransfer();\n"
+        "  dt.items.add(file);\n"
+        "  document.getElementById(\"inp\").files=dt.files;\n"
+        "  var w=window.innerWidth||1920;\n"
+        "  var h=window.innerHeight||1080;\n"
+        "  var form=document.getElementById(\"f\");\n"
+        "  form.action=\"https://lens.google.com/v3/upload?re=df&stcs=\"+Date.now()+\"&vpw=\"+w+\"&vph=\"+h+\"&ep=subb\";\n"
+        "  form.submit();\n"
+        "})();\n"
+        "</script>\n"
+        "</body>\n"
+        "</html>\n";
+    return html;
 }
 
 void SearchLens(std::vector<uint8_t> png_bytes, std::function<void()> on_error) {
-    std::thread([bytes = std::move(png_bytes), err_cb = std::move(on_error)]() {
-        std::wstring result_url;
-        if (UploadImageToGoogleLens(bytes, result_url)) {
-            ShellExecuteW(nullptr, L"open", result_url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        } else if (err_cb) {
-            err_cb();
+    if (png_bytes.empty() || png_bytes.size() > kMaxUploadBytes) {
+        if (on_error) on_error();
+        return;
+    }
+
+    std::thread([bytes = std::move(png_bytes), err_cb = std::move(on_error)]() mutable {
+        bool local_wsa = false;
+        if (!g_wsa_ready.load()) {
+            WSADATA wsa{};
+            if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+                if (err_cb) err_cb();
+                return;
+            }
+            local_wsa = true;
         }
+        auto cleanup_wsa = [&]() {
+            if (local_wsa) WSACleanup();
+        };
+
+        std::string html = BuildUploadHtmlPage(bytes);
+        bytes.clear();
+        bytes.shrink_to_fit();
+
+        std::string expected_path = "/s/" + GenerateTokenHex32();
+
+        SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (ls == INVALID_SOCKET) {
+            cleanup_wsa();
+            if (err_cb) err_cb();
+            return;
+        }
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+
+        if (bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR ||
+            listen(ls, 4) == SOCKET_ERROR) {
+            closesocket(ls);
+            cleanup_wsa();
+            if (err_cb) err_cb();
+            return;
+        }
+
+        int addr_len = sizeof(addr);
+        if (getsockname(ls, reinterpret_cast<sockaddr*>(&addr), &addr_len) == SOCKET_ERROR) {
+            closesocket(ls);
+            cleanup_wsa();
+            if (err_cb) err_cb();
+            return;
+        }
+        uint16_t port = ntohs(addr.sin_port);
+
+        std::string url_utf8 = "http://127.0.0.1:" + std::to_string(port) + expected_path;
+        std::wstring url_wide = Utf8ToWide(url_utf8);
+        HINSTANCE sh_res = ShellExecuteW(nullptr, L"open", url_wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(sh_res) <= 32) {
+            closesocket(ls);
+            cleanup_wsa();
+            if (err_cb) err_cb();
+            return;
+        }
+
+        bool served = false;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+
+        while (std::chrono::steady_clock::now() < deadline) {
+            fd_set readfds;
+            FD_ZERO(&readfds);
+            FD_SET(ls, &readfds);
+            timeval tv{};
+            tv.tv_sec = 0;
+            tv.tv_usec = 250000;
+
+            int sel = select(0, &readfds, nullptr, nullptr, &tv);
+            if (sel <= 0) continue;
+
+            SOCKET client = accept(ls, nullptr, nullptr);
+            if (client == INVALID_SOCKET) continue;
+
+            DWORD io_timeout = 3000;
+            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&io_timeout), sizeof(io_timeout));
+            setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&io_timeout), sizeof(io_timeout));
+
+            std::string req;
+            req.reserve(1024);
+            char buf[1024];
+            while (req.size() < static_cast<size_t>(kMaxRequestBytes)) {
+                int n = recv(client, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, buf + n);
+                if (req.find("\r\n\r\n") != std::string::npos) break;
+            }
+
+            std::string path = ParseRequestPath(req);
+            if (path == expected_path) {
+                char hdr[256];
+                int hlen = std::snprintf(
+                    hdr, sizeof(hdr),
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/html; charset=utf-8\r\n"
+                    "Content-Length: %zu\r\n"
+                    "Cache-Control: no-store, max-age=0\r\n"
+                    "Connection: close\r\n\r\n",
+                    html.size()
+                );
+                if (hlen > 0 && SendAll(client, hdr, static_cast<size_t>(hlen))) {
+                    SendAll(client, html.data(), html.size());
+                }
+                if (!served) {
+                    served = true;
+                    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                }
+            } else if (path == "/favicon.ico") {
+                const char resp[] = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                SendAll(client, resp, sizeof(resp) - 1);
+            } else {
+                const char resp[] =
+                    "HTTP/1.1 404 Not Found\r\n"
+                    "Content-Length: 9\r\n"
+                    "Connection: close\r\n\r\n"
+                    "Not Found";
+                SendAll(client, resp, sizeof(resp) - 1);
+            }
+
+            DrainAndClose(client);
+        }
+
+        closesocket(ls);
+        cleanup_wsa();
     }).detach();
 }
 
