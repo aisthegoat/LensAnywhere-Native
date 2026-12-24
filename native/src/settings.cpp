@@ -319,11 +319,6 @@ std::wstring GetSettingsPath() {
     return base + L"\\LensAnywhere\\settings.json";
 }
 
-std::wstring GetLocalDataDir() {
-    std::wstring base = GetKnownFolderOrEnv(FOLDERID_LocalAppData, L"LOCALAPPDATA");
-    return base + L"\\LensAnywhere";
-}
-
 AppSettings LoadSettings() {
     AppSettings s;
     std::wstring path = GetSettingsPath();

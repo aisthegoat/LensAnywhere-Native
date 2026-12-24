@@ -1,6 +1,5 @@
 # Build artifacts
 native/build/
-native/third_party/
 *.o
 *.obj
 *.res

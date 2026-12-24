@@ -1,25 +1,7 @@
-param(
-    [string]$CloudflaredPath = ""
-)
-
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $outDir = Join-Path $root "build"
-$thirdPartyDir = Join-Path $root "third_party"
-$cfTarget = Join-Path $thirdPartyDir "cloudflared.exe"
-
-New-Item -ItemType Directory -Path $outDir, $thirdPartyDir -Force | Out-Null
-
-if ($CloudflaredPath) {
-    if (-not (Test-Path $CloudflaredPath)) {
-        throw "Specified cloudflared.exe not found: $CloudflaredPath"
-    }
-    Copy-Item $CloudflaredPath $cfTarget -Force
-} elseif (-not (Test-Path $cfTarget)) {
-    $url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
-    Write-Host "Downloading cloudflared.exe from $url..."
-    Invoke-WebRequest -Uri $url -OutFile $cfTarget -UseBasicParsing
-}
+New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 
 $resObj = Join-Path $outDir "app.res.o"
 & windres.exe (Join-Path $root "resources\app.rc") -O coff -o $resObj
@@ -42,7 +24,7 @@ $args = @(
 ) + $sources + @(
     $resObj,
     "-o", $outExe,
-    "-lgdiplus", "-lws2_32", "-lwinhttp", "-ldwmapi",
+    "-lgdiplus", "-lwinhttp", "-ldwmapi",
     "-lole32", "-lshell32", "-lcomctl32", "-luxtheme", "-lshlwapi", "-luuid"
 )
 

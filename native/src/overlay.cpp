@@ -414,7 +414,7 @@ void CaptureAndSearch(OverlayState* st, RECT sel) {
         cb.on_notify(L"LensAnywhere", L"Opening search in Google Lens...\n" + info, false);
     }
 
-    Tunnel::SearchLens(std::move(png_bytes));
+    Tunnel::SearchLens(std::move(png_bytes), cb.on_upload_error);
     DestroyWindow(st->hwnd);
 }
 

@@ -25,11 +25,12 @@ It lets you capture any region of your Windows screen with a customizable global
 
 ### Key Improvements in This Fork
 
+- **Direct HTTPS Upload to Google Lens**: Replaces the broken `trycloudflare.com` + `uploadbyurl` workaround with direct WinHTTP `multipart/form-data` upload to `lens.google.com/v3/upload`. No `cloudflared.exe`, no local HTTP server, and zero tunnel expiration issues.
 - **Fixed Persistent Configuration (`%APPDATA%\LensAnywhere\settings.json`)**: Fixes the bug where settings and `onboarding_completed` were written inside PyInstaller's temporary `_MEI*` folder and lost on every launch.
-- **Native C++20 Win32 + GDI+ Rewrite (`native/`)**: Removes the Python/PySide6 runtime and PyInstaller `--onefile` bootloader overhead:
-  - **Idle RAM**: ~`2.2 MB` private memory (`< 1 MB` working set after trim) vs ~`87–110 MB` RSS in the original PySide6 build.
-  - **Instant Startup**: No temporary extraction (`_MEI*`) on every launch; `cloudflared.exe` is cached once in `%LOCALAPPDATA%\LensAnywhere\`.
-  - **Single Instance & Clean Lifecycle**: Named mutex prevents duplicate tray instances, and `cloudflared.exe` is bound to a Windows Job Object so it exits cleanly with the app.
+- **Native C++20 Win32 + GDI+ Rewrite (`native/`)**: Removes the Python/PySide6 runtime, PyInstaller bootloader, and embedded tunnel binary:
+  - **Tiny Executable & Zero External Dependencies**: Single standalone executable with no runtime extraction.
+  - **Minimal Memory Footprint**: ~`2 MB` private memory (`< 1 MB` working set after trim) with no background `cloudflared.exe` process.
+  - **Instant Startup & Single Instance**: Ready immediately on launch; named mutex prevents duplicate tray instances.
 
 ---
 
@@ -44,7 +45,7 @@ It lets you capture any region of your Windows screen with a customizable global
 ## Features
 
 - **Instant Region Cropping**: Per-monitor DPI-aware translucent overlay (`Shift+Alt+S` by default, customizable in Settings).
-- **Direct Google Lens Search**: Serves captures from RAM over an ephemeral Cloudflare Tunnel (`trycloudflare.com`).
+- **Direct Google Lens Search**: Uploads captured PNG bytes directly from RAM to Google Lens over HTTPS and opens the results in your default browser.
 - **Clipboard & Auto-Save**: Optional automatic copy to clipboard (`CF_DIB`) and saving PNG captures to a chosen folder.
 - **Background System Tray**: Minimal footprint with dark-themed Settings and Welcome windows built with native Win32/GDI+.
 
@@ -55,18 +56,11 @@ It lets you capture any region of your Windows screen with a customizable global
 ### Prerequisites
 
 - **MinGW-w64 / LLVM-MinGW** (`g++` with C++20 support and `windres`)
-- Internet access on first build (to download `cloudflared-windows-amd64.exe`), or pass an existing `cloudflared.exe` via `-CloudflaredPath`
 
 ### Build
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\native\build.ps1
-```
-
-Or using an existing `cloudflared.exe`:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\native\build.ps1 -CloudflaredPath "C:\path\to\cloudflared.exe"
 ```
 
 The standalone executable will be created at `native\build\LensAnywhere.exe`.
@@ -81,17 +75,11 @@ Settings are stored persistently per user at:
 %APPDATA%\LensAnywhere\settings.json
 ```
 
-The cached `cloudflared.exe` binary (for the native build) is extracted once to:
-
-```text
-%LOCALAPPDATA%\LensAnywhere\cloudflared.exe
-```
-
 ---
 
 ## Privacy & Legal Disclaimer
 
-- **Data Handling**: LensAnywhere does not upload or persist screenshots on third-party image hosts; captures stay in memory and are streamed locally through your ephemeral Cloudflare Tunnel directly to Google Lens.
+- **Data Handling**: LensAnywhere does not upload or persist screenshots on third-party image hosts; captures stay in memory and are sent directly over HTTPS to Google Lens.
 - **Non-Affiliation**: Independent open-source utility, not affiliated with or endorsed by Google LLC. *Google Lens* is a trademark of Google LLC.
 
 ---

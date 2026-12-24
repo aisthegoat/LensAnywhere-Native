@@ -16,7 +16,7 @@ namespace {
 constexpr wchar_t kTrayClassName[] = L"LensAnywhereTrayHostWnd";
 constexpr UINT WM_TRAYICON = WM_USER + 1;
 constexpr UINT WM_APP_SHOW_SETTINGS = WM_APP + 1;
-constexpr UINT_PTR kTunnelTimerId = 1;
+constexpr UINT WM_APP_UPLOAD_FAILED = WM_APP + 2;
 constexpr int kHotkeyId = 1;
 
 constexpr UINT IDM_CAPTURE = 1001;
@@ -47,7 +47,7 @@ void UpdateTrayIcon(bool add_new) {
             GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR
         ));
     }
-    const wchar_t* tip = Tunnel::IsServerReady() ? L"LensAnywhere (Ready)" : L"LensAnywhere (Connecting Tunnel...)";
+    const wchar_t* tip = L"LensAnywhere (Ready)";
     std::wcsncpy(g_nid.szTip, tip, sizeof(g_nid.szTip) / sizeof(wchar_t) - 1);
     Shell_NotifyIconW(add_new ? NIM_ADD : NIM_MODIFY, &g_nid);
 }
@@ -71,7 +71,7 @@ void SyncHotkeyRegistration() {
         UnregisterHotKey(g_tray_hwnd, kHotkeyId);
         g_hotkey_registered = false;
     }
-    if (g_settings.hotkey_enabled && Tunnel::IsServerReady()) {
+    if (g_settings.hotkey_enabled) {
         UINT mods = 0, vk = 0;
         if (g_settings.ToWin32Hotkey(mods, vk)) {
             if (RegisterHotKey(g_tray_hwnd, kHotkeyId, mods, vk)) {
@@ -99,15 +99,16 @@ void OpenSettings() {
 }
 
 void TriggerCapture() {
-    if (!Tunnel::IsServerReady()) {
-        ShowTrayBalloon(L"LensAnywhere", L"Cloudflare Tunnel initializing... Please wait a few seconds.", true);
-        return;
-    }
     OverlayCallbacks cb;
     cb.get_settings = []() { return g_settings; };
     cb.on_open_settings = []() { OpenSettings(); };
     cb.on_notify = [](const std::wstring& title, const std::wstring& msg, bool warn) {
         ShowTrayBalloon(title, msg, warn);
+    };
+    cb.on_upload_error = []() {
+        if (g_tray_hwnd) {
+            PostMessageW(g_tray_hwnd, WM_APP_UPLOAD_FAILED, 0, 0);
+        }
     };
     cb.on_closed = []() {
         TrimMemory();
@@ -155,13 +156,12 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             OpenSettings();
             return 0;
 
-        case WM_TIMER:
-            if (wp == kTunnelTimerId && Tunnel::IsServerReady()) {
-                KillTimer(hwnd, kTunnelTimerId);
-                SyncHotkeyRegistration();
-                UpdateTrayIcon(false);
-                TrimMemory();
-            }
+        case WM_APP_UPLOAD_FAILED:
+            ShowTrayBalloon(
+                L"LensAnywhere",
+                L"Could not upload capture to Google Lens. Please check your internet connection and try again.",
+                true
+            );
             return 0;
 
         case WM_TRAYICON:
@@ -188,7 +188,6 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_DESTROY:
-            KillTimer(hwnd, kTunnelTimerId);
             if (g_hotkey_registered) {
                 UnregisterHotKey(hwnd, kHotkeyId);
                 g_hotkey_registered = false;
@@ -254,7 +253,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     }
 
     UpdateTrayIcon(true);
-    SetTimer(g_tray_hwnd, kTunnelTimerId, 500, nullptr);
+    SyncHotkeyRegistration();
 
     if (!g_settings.onboarding_completed) {
         AppUi::ShowWelcomeWindow(hInstance, MakeUiCallbacks());
